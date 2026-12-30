@@ -71,6 +71,31 @@ impl Gate {
         Gate::new(default_path(), yes, Box::new(ask_terminal))
     }
 
+    /// Drive moves the real pointer and keyboard, so it has a question of its
+    /// own: asked on every run, never remembered, and `--yes` (who receives
+    /// the screen) does not answer it. `allowed`: `--allow-drive` was given.
+    pub fn check_drive(&mut self, allowed: bool, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        if allowed {
+            output("drive: allowed with --allow-drive".into());
+            return Ok(());
+        }
+        let question = "Drive lets Freefall see the monitor you work on (any of them), move your real mouse and type on your real keyboard, in any app, while \
+                        this run lasts. Press Esc twice to stop it. Type yes and Enter to allow, or just Enter to stop: ";
+        let answer = (self.ask)(question, &mut || {});
+        match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
+            Some(a) if a == "y" || a == "yes" => {
+                output("drive: allowed for this run".into());
+                Ok(())
+            }
+            Some(_) => Err("nothing was done: you did not allow Drive".into()),
+            None => Err(
+                "nothing was done: Drive needs your yes and no one could answer (no terminal). Run it in a \
+                         terminal, or add --allow-drive"
+                    .into(),
+            ),
+        }
+    }
+
     /// The recipients accepted so far; None before the first yes.
     fn accepted(&self) -> Option<BTreeSet<String>> {
         let text = std::fs::read_to_string(self.path.as_ref()?).ok()?;
@@ -238,6 +263,32 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn drive_needs_its_own_yes_every_time() {
+        let path = dir("drive").join(FILE);
+        // --yes accepts who receives the screen, never Drive.
+        let (mut g, asked) = gate(&path, true, &[Some(""), Some("yes\n"), Some("n"), None]);
+        let mut out = Vec::new();
+        assert!(
+            g.check_drive(false, &mut |l| out.push(l)).is_err(),
+            "Enter alone is a no"
+        );
+        assert!(g.check_drive(false, &mut |l| out.push(l)).is_ok());
+        assert!(
+            g.check_drive(false, &mut |l| out.push(l)).is_err(),
+            "asked again, not remembered"
+        );
+        assert!(
+            g.check_drive(false, &mut |l| out.push(l))
+                .unwrap_err()
+                .contains("--allow-drive")
+        );
+        assert_eq!(asked.borrow().len(), 4);
+        assert!(g.check_drive(true, &mut |l| out.push(l)).is_ok());
+        assert_eq!(asked.borrow().len(), 4, "--allow-drive is the yes");
+        assert!(!path.exists(), "nothing is kept");
     }
 
     /// A gate that answers `answers` in order and records each question.

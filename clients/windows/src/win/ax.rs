@@ -14,6 +14,8 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::time::{Duration, Instant};
+
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -25,8 +27,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
@@ -126,6 +129,8 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
+    /// The app read last, once its first read was done (see `tree`).
+    woken: Option<TargetBinding>,
 }
 
 impl WinAx {
@@ -152,6 +157,7 @@ impl WinAx {
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
+                woken: None,
             })
         }
     }
@@ -228,8 +234,24 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
-impl Accessibility for WinAx {
-    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+/// How long the first read of a browser waits for its page.
+const PAGE_WAIT: Duration = Duration::from_secs(2);
+const PAGE_POLL: Duration = Duration::from_millis(150);
+
+/// How many elements `roots` hold, once a page (a document) is among them.
+fn page_nodes(roots: &[UiaElement]) -> Option<usize> {
+    fn walk(e: &UiaElement, count: &mut usize, page: &mut bool) {
+        *count += 1;
+        *page |= e.control_type == uia::control::DOCUMENT;
+        e.children.iter().for_each(|c| walk(c, count, page));
+    }
+    let (mut count, mut page) = (0, false);
+    roots.iter().for_each(|e| walk(e, &mut count, &mut page));
+    page.then_some(count)
+}
+
+impl WinAx {
+    fn read_tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
         if probe::start_time(target.pid) != Some(target.start_time) {
@@ -272,6 +294,47 @@ impl Accessibility for WinAx {
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+}
+
+impl Accessibility for WinAx {
+    fn focus_is_secure(&mut self) -> Result<bool, String> {
+        // SAFETY: live reads of the focused element's kind on this thread's
+        // UIA client; its text is never asked for.
+        unsafe {
+            let e = self.uia.GetFocusedElement().map_err(err("focused element"))?;
+            if e.CurrentIsPassword().map_err(err("is password"))?.as_bool() {
+                return Ok(true);
+            }
+            let kind = e.CurrentControlType().map_err(err("control type"))?;
+            // A browser that has not built its accessibility tree yet, or an
+            // app without one, reports only a window or a pane: unclear.
+            if kind == UIA_WindowControlTypeId || kind == UIA_PaneControlTypeId {
+                return Err("only the window reports focus, not the field in it".into());
+            }
+            Ok(false)
+        }
+    }
+
+    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        let mut tree = self.read_tree(target, region, frame)?;
+        if self.woken != Some(target) {
+            self.woken = Some(target);
+            // The first read of a browser starts its accessibility tree and
+            // returns the window alone: read again until the page is there.
+            let deadline = Instant::now() + PAGE_WAIT;
+            let mut before = None;
+            while probe::is_browser(target) && Instant::now() < deadline {
+                let now = page_nodes(&self.last);
+                if now.is_some() && now == before {
+                    break;
+                }
+                before = now;
+                std::thread::sleep(PAGE_POLL);
+                tree = self.read_tree(target, region, frame)?;
+            }
+        }
+        Ok(tree)
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

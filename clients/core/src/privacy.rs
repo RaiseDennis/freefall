@@ -334,6 +334,15 @@ pub fn plan_capture(
 /// Answers whether a pid is still the same process.
 pub trait ProcessProbe {
     fn start_time(&self, pid: u32) -> Option<u64>;
+    /// Full-screen Drive: the app in front and its name. None: unknown, or
+    /// one whose controls are never read (Freefall itself, a password manager).
+    fn front_app(&self) -> Option<(TargetBinding, String)> {
+        None
+    }
+    /// The process whose window a click at this screen point reaches.
+    fn owner_at(&self, _x: f64, _y: f64) -> Option<u32> {
+        None
+    }
 }
 
 /// Checks every frame before it is sent. In Private mode the first frame from

@@ -140,6 +140,20 @@ The Demo model never acts: it runs in Dry run and Guide only, and is refused in 
 2. Run `freefall client --fake --mode dry-run --text hi` in the second. Look for `ok=true` and a dry-run message. The `--fake` flag simulates the desktop. The first command selects the offline model.
 3. Press Ctrl+C in the first terminal to stop the brain.
 
+**Windows from this folder, with Drive and voice.** Double-click **Install Freefall.cmd** in this folder and choose where the AI should run:
+
+- **On this PC**: free and private. It installs [Ollama](https://ollama.com) and downloads the Qwen model that fits your graphics card.
+- **In the cloud**: OpenAI, Anthropic or OpenRouter, with your own key, which it checks. That company receives pictures of your screen while Freefall works.
+
+It also installs what is missing (Microsoft C++ Build Tools, Rust, Python 3.13). If Windows asks whether an installer may make changes, choose Yes. To install from PowerShell instead: press Start, type `PowerShell`, right-click **Windows PowerShell**, choose **Run as administrator**, then run, with the path to this folder:
+
+```powershell
+cd C:\FreefallProject\freefall-main
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+```
+
+**To start Freefall**, double-click it on the desktop or press **Ctrl+Alt+F9**. Hold **F9** (or the button) and say what you want, or type it. To talk without a key, choose an open microphone under **Settings > How to talk**: it acts on what follows "Freefall", or on anything that sounds like a request. What it hears is turned into text on this PC. **Esc twice** stops it; with an open microphone, so does saying "stop". Before a risky step it asks, out loud and in a window: hold **F9** and say yes or no, or click. With an open microphone, say "Freefall, yes" or "no". Minimised, Freefall goes on listening for F9; closed, it stops. **Settings** has the AI, the microphone, the talk key and starting with Windows. Do not start it as administrator: it refuses.
+
 **Windows x64 preview.** Download `Freefall-windows-x64.msi` from the [releases page](https://github.com/walidboulanouar/freefall/releases/latest) and run it. It is not signed yet, so Windows SmartScreen may stop it first: choose **More info**, then **Run anyway**. It installs into Program Files, puts its `bin` folder on PATH and adds **Freefall** to the Start menu, which starts the brain and asks for tasks. The commands below work in a terminal opened after the install (an older one still has the old PATH). Start with no other Freefall brain running: close the Start menu Freefall window and its "Freefall brain" window first.
 
 1. Run `freefall-brain --provider fake:demo --decider local` in the first terminal. Wait for `brain listening`.

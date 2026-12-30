@@ -28,6 +28,7 @@ pub mod hooks;
 pub mod keys;
 pub mod launch;
 pub mod layout;
+pub mod open;
 pub mod uia;
 pub mod winlist;
 
@@ -49,6 +50,9 @@ pub const CLIENT_NAME: &str = concat!(
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
         Some(name) => format!("only the windows of {name} (Private mode)"),
+        None if a.mode == freefall_client_core::protocol::Mode::Drive => {
+            "your full screen: the monitor the app in front is on, on any of your monitors,".into()
+        }
         None => "your full screen (display 1)".into(),
     };
     format!(
@@ -160,7 +164,12 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         window_changed: None,
+        confirmer: Some(Box::new(win::confirm::ask)),
+        opener: Some(Box::new(move |name: &str| win::open_named(name, &windows_dir))),
     };
+    if a.mode == freefall_client_core::protocol::Mode::Drive {
+        win::interrupted::let_go_on_exit();
+    }
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
@@ -172,6 +181,8 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         window_changed: None,
+        confirmer: None,
+        opener: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

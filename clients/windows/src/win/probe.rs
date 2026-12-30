@@ -4,17 +4,17 @@
 
 use std::ffi::c_void;
 
-use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo, is_password_manager};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -223,12 +223,46 @@ pub fn password_manager_windows_for(target_pid: Option<u32>) -> Vec<[f64; 4]> {
     winlist::password_manager_rects_for(&raw_windows(), target_pid, &exe, &title)
 }
 
+/// The app draws web pages: Chrome, Edge and other Chromium or Electron
+/// apps, or Firefox. They build an accessibility tree only once asked.
+pub fn is_browser(target: TargetBinding) -> bool {
+    raw_windows().iter().any(|w| {
+        w.pid == target.pid && (w.class.starts_with("Chrome_WidgetWin") || w.class.starts_with("MozillaWindowClass"))
+    })
+}
+
 /// The real process probe for the frame guard.
 pub struct WinProbe;
 
 impl ProcessProbe for WinProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
         start_time(pid)
+    }
+
+    fn front_app(&self) -> Option<(TargetBinding, String)> {
+        // SAFETY: takes no arguments; a null window has no owner below.
+        let h = unsafe { GetForegroundWindow() };
+        if h.0.is_null() {
+            return None;
+        }
+        let (pid, _) = owner_of(h);
+        let path = image_path(pid)?;
+        if pid == std::process::id() || is_password_manager(&path, &title(h.0 as isize)) {
+            return None;
+        }
+        let name = std::path::Path::new(&path).file_stem()?.to_string_lossy().into_owned();
+        let start_time = start_time(pid)?;
+        Some((TargetBinding { pid, start_time }, name))
+    }
+
+    fn owner_at(&self, x: f64, y: f64) -> Option<u32> {
+        let point = POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        };
+        // SAFETY: plain queries; a null window has no owner.
+        let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        (!root.0.is_null()).then(|| owner_of(root).0)
     }
 }
 

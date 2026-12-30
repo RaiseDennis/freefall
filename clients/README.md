@@ -34,8 +34,8 @@ cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text 
 
 Modes: dry-run (the default), background (needs `--private`: it acts only on
 the bound app), guide (explain, point and draw; the client refuses every
-acting command itself) and drive (needs the app's consent flow, so the
-headless binaries refuse it).
+acting command itself) and drive (Windows only; asks first, so the Linux
+binary refuses it).
 
 During a Background task the clients normally capture about once a second.
 After a successful click, keystroke or accessibility action they check for

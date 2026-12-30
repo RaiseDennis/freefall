@@ -490,7 +490,7 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
             let current = current.ok_or("bad_command: could not read the current field value")?;
             UiaAct::SetValue(format!("{current}{text}"))
         }
-        AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
+        AxAction::Insert(_) => return Err("input_not_focused: that element takes no text".into()),
     })
 }
 

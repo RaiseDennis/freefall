@@ -6,7 +6,8 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
+                 [--allow-drive]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -80,11 +81,29 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive (`--mode drive`) asks for its own yes on every run, or takes
+`--allow-drive`; `--yes` does not answer it. The brain grants Drive only to the
+client that started it. In full-screen Drive:
+
+- Frames follow the app in front, on whichever monitor it is. One monitor is
+  shared at a time, at full detail.
+- The brain gets the front app's controls (`ax.elements` with `app` and
+  `covered`), never a password manager's. A browser builds its accessibility
+  tree when first asked, so its first read waits up to 2 s for the page.
+- Typing asks first when the focused field is a password field or Windows
+  cannot tell. Other risky steps ask too, in a dialog whose default is Cancel;
+  the app that was in front gets the front back before the step runs.
+- `open "name"` starts a Start menu app, a known folder or an http(s) address
+  (`src/open.rs`).
+
+`app.py` is the window people use; `setup-window.ps1` is the installer's. `talk.py`
+is what they share, and runs in a terminal too: push to talk for Drive: hold F9, speak, let go. Speech is
+transcribed on this computer (Parakeet). It asks for Drive once, then reads each
+risky step out loud and takes a yes or no said while F9 is held. It refuses to
+run as administrator or twice at the same time. `install-windows.ps1` in the
+repository root installs both. `scripts/e2e_drive.py` tests Drive on a real
+desktop: a browser on every monitor, a desktop app and opening an app. It uses
+the real mouse and keyboard for about half a minute.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

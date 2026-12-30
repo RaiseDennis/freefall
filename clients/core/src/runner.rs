@@ -23,7 +23,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, Confirmer, Opener, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +37,9 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// `--allow-drive`: the yes to Drive (real mouse and keyboard), given on
+    /// the command line. Without it a Drive run asks in the terminal.
+    pub allow_drive: bool,
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
@@ -51,6 +54,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        allow_drive: false,
         show_password_managers: false,
     };
     let mut it = args.iter();
@@ -70,21 +74,16 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--allow-drive" => a.allow_drive = true,
             "--show-password-managers" => a.show_password_managers = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive has a consent step (consent::Gate::check_drive), a confirmation
+    // dialog and real desktop tests on Windows only (tests/e2e_windows.rs).
+    if a.mode == Mode::Drive && !cfg!(windows) {
+        return Err("drive mode works on Windows only in this client".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -123,8 +122,9 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--allow-drive] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
+Drive (Windows) uses your real mouse and keyboard: it asks first, or pass --allow-drive.
 --fake uses a simulated desktop. It does not select an offline model.";
 
 /// Handle help and argument errors before opening any desktop backend.
@@ -228,6 +228,10 @@ pub struct RunHooks {
     /// regular check, so a hidden window's hold reaches the brain within a
     /// read, not up to a second later (public #3401). None: regular checks only.
     pub window_changed: Option<WindowChanged>,
+    /// Asks the user about risky steps. None: every one is denied.
+    pub confirmer: Option<Confirmer>,
+    /// Opens apps, folders and web addresses in full-screen Drive.
+    pub opener: Option<Opener>,
 }
 
 /// See [`RunHooks::window_changed`].
@@ -243,6 +247,8 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             window_changed: None,
+            confirmer: None,
+            opener: None,
         }
     }
 }
@@ -304,10 +310,24 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
+    if a.mode == Mode::Drive {
+        // Before connecting: session.create already tells the brain. A --fake
+        // run touches no real input, so it has no one to ask.
+        if let Some(gate) = &mut hooks.consent {
+            gate.check_drive(a.allow_drive, &mut output)?;
+        }
+        cfg.drive_consent = true;
+    }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirmer) = hooks.confirmer.take() {
+        c.set_confirmer(confirmer);
+    }
+    if let Some(opener) = hooks.opener.take() {
+        c.set_opener(opener);
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
@@ -1779,14 +1799,14 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_is_windows_only() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(parse_args(&s(&["--mode", "drive"])).is_ok(), cfg!(windows));
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

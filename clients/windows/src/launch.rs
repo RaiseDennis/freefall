@@ -195,9 +195,19 @@ pub fn start(
     windows_dir: &Path,
     spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    start_program(&launch.program, &launch.args, windows_dir, spawn)
+}
+
+/// [`start`] for any program and arguments.
+pub fn start_program(
+    program: &Path,
+    args: &[String],
+    windows_dir: &Path,
+    spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> Result<(), String> {
     use std::process::{Command, Stdio};
-    let mut cmd = Command::new(&launch.program);
-    cmd.args(&launch.args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(windows_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -208,7 +218,7 @@ pub fn start(
             cmd.env_remove(&key);
         }
     }
-    spawn(&mut cmd).map_err(|e| format!("{}: {e}", launch.program.display()))
+    spawn(&mut cmd).map_err(|e| format!("{}: {e}", program.display()))
 }
 
 #[cfg(test)]

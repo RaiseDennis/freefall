@@ -3,7 +3,9 @@
 
 pub mod ax;
 pub mod capture;
+pub mod confirm;
 pub mod input;
+pub mod interrupted;
 pub mod jpeg;
 pub mod monitor;
 pub mod probe;
@@ -165,6 +167,35 @@ pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
         let _ = unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) };
     }
     spawned
+}
+
+/// How long an opened app may take to come to the front.
+const OPEN_FRONT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `open "name"` in full-screen Drive (`open::resolve`), then wait for a new
+/// window in front so the next line does not go to the old one.
+pub fn open_named(name: &str, windows_dir: &std::path::Path) -> Result<serde_json::Value, String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let shortcuts = crate::open::start_menu_shortcuts();
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    let o = crate::open::resolve(name, windows_dir, home.as_deref(), &shortcuts)?;
+    // SAFETY: takes no arguments; only compared.
+    let front = || unsafe { GetForegroundWindow() }.0 as isize;
+    let before = front();
+    crate::launch::start_program(&o.program, &o.args, windows_dir, spawn_alone)
+        .map_err(|e| format!("bad_command: could not open {}: {e}", o.shown))?;
+    let deadline = std::time::Instant::now() + OPEN_FRONT_WAIT;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = front();
+        if now != 0 && now != before {
+            break;
+        }
+    }
+    // Named as the next element table names it, so the brain sees one app.
+    let app = freefall_client_core::privacy::ProcessProbe::front_app(&probe::WinProbe).map(|(_, name)| name);
+    let shown = app.filter(|_| front() != before).unwrap_or(o.shown);
+    Ok(serde_json::json!({ "via": "open", "open": o.kind, "opened_app": shown }))
 }
 
 /// Capture, UI Automation, input and the process probe. `target` is the

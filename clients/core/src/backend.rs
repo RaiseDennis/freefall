@@ -61,6 +61,12 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Full-screen Drive: whether the control with keyboard focus, in any
+    /// app, is a password field. Reads its kind only, never its text. An
+    /// error (not supported, or unclear) counts as a password field.
+    fn focus_is_secure(&mut self) -> Result<bool, String> {
+        Err("this client cannot tell which field has focus".into())
+    }
 }
 
 /// What a typed text line's read-back told (`observed.verified`, public #3454).

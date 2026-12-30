@@ -175,6 +175,16 @@ pub fn env_base_url(vendor: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// The two deciders of `split:<done spec>|<other spec>`, each named for
+/// itself. None for any other spec, and for a garbled one, which is then
+/// named as it is.
+fn split_halves(spec: &str) -> Option<[&str; 2]> {
+    let (vendor, rest) = spec.trim().split_once(':')?;
+    let (done, other) = rest.split_once('|')?;
+    let whole = |half: &str| !half.trim().is_empty() && !half.contains('|');
+    (vendor.trim().eq_ignore_ascii_case("split") && whole(done) && whole(other)).then_some([done, other])
+}
+
 /// Who receives what: each hosted service with the brain's jobs that send
 /// to it, in the order planner, safety check, speech-to-text.
 fn recipients_with_jobs(
@@ -192,11 +202,12 @@ fn recipients_with_jobs(
     // on this computer only when the brain says so too (`screen_local`).
     // Speech-to-text gets the voice, which `screen_local` does not cover.
     let screen = created.screen_local;
-    let jobs = [
-        ("planner", created.provider.as_deref().map(Some), screen),
-        ("safety check", created.decider.as_deref().map(Some), screen),
-        ("speech-to-text", stt, Some(true)),
-    ];
+    let mut jobs = vec![("planner", created.provider.as_deref().map(Some), screen)];
+    match created.decider.as_deref().and_then(split_halves) {
+        Some(halves) => jobs.extend(halves.map(|half| ("safety check", Some(Some(half)), screen))),
+        None => jobs.push(("safety check", created.decider.as_deref().map(Some), screen)),
+    }
+    jobs.push(("speech-to-text", stt, Some(true)));
     let mut to: Vec<(String, Vec<&'static str>)> = Vec::new();
     for (job, spec, screen_local) in jobs {
         let name = match spec {
@@ -207,6 +218,7 @@ fn recipients_with_jobs(
             },
         };
         match to.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, js)) if js.contains(&job) => {}
             Some((_, js)) => js.push(job),
             None => to.push((name, vec![job])),
         }
@@ -302,6 +314,30 @@ mod tests {
             screen_local: Some(true),
             owner_proof: None,
         }
+    }
+
+    #[test]
+    fn each_half_of_a_split_safety_check_is_named_for_itself() {
+        let to = |provider: &str, decider: &str| recipients(&created(provider, decider, "off", true), &none);
+        let qwen = "ollama:qwen3.5:27b";
+        assert!(to(qwen, "split:structured:ollama:qwen3.5:27b|local").is_empty());
+        let claude = "anthropic:claude-haiku-5-5";
+        assert_eq!(
+            to(claude, "split:structured:anthropic:claude-haiku-5-5|local"),
+            ["Anthropic"]
+        );
+        assert_eq!(to(qwen, "split:local|openai:gpt-6-luna"), ["OpenAI"]);
+        assert_eq!(to(qwen, "split:openai:gpt-6-luna|openai:gpt-6-luna"), ["OpenAI"]);
+        assert_eq!(to(qwen, "split:structured:ollama:x:235b-cloud|local").len(), 1);
+        for garbled in ["split:", "split:local", "split:local|", "split:local|local|local"] {
+            assert_eq!(to(qwen, garbled), ["split"], "{garbled}");
+        }
+        let mut c = created(qwen, "split:structured:ollama:qwen3.5:27b|local", "off", true);
+        c.screen_local = Some(false);
+        assert!(
+            !recipients(&c, &none).is_empty(),
+            "the brain does not say it stays here"
+        );
     }
 
     #[test]

@@ -240,6 +240,18 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// Shows the user what a risky step would do and returns true only for a yes.
+/// It calls the second argument again and again while it waits, and gives up
+/// (no) once that returns false: Esc twice was pressed.
+pub type Confirmer = Box<dyn FnMut(&str, &mut dyn FnMut() -> bool) -> bool>;
+
+/// Opens what `open "name"` names; returns `observed` for the brain.
+pub type Opener = Box<dyn FnMut(&str) -> Result<Value, String>>;
+
+/// How long after a command keyboard focus may still be moving: a password
+/// field just clicked must be seen before anything is typed.
+const FOCUS_MOVES: Duration = Duration::from_millis(250);
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -252,7 +264,12 @@ pub struct Client<T: Transport> {
     /// Only ax.query needs the mask, and it always uses the newest frame.
     last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
+    /// Element tables sent, each with the app instance it lists.
+    tables: VecDeque<(String, Vec<AxElement>, TargetBinding)>,
+    /// Full-screen Drive: the app in front at the last frame.
+    front: Option<(TargetBinding, String)>,
+    /// Its name and covered elements in the last table sent.
+    last_front: (Option<String>, Vec<u32>),
     /// The last table sent, its gate-only rows (`privacy::gate_table`), and
     /// the frame size: the same again goes out as `unchanged`.
     last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
@@ -271,6 +288,10 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Asks the user about a risky step. None: `cfg.confirm` answers.
+    confirmer: Option<Confirmer>,
+    /// Opens an app, folder or web address in full-screen Drive. None: refused.
+    opener: Option<Opener>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -324,6 +345,8 @@ impl<T: Transport> Client<T> {
             last_keep: None,
             guard,
             tables: VecDeque::new(),
+            front: None,
+            last_front: (None, Vec::new()),
             last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
@@ -333,6 +356,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmer: None,
+            opener: None,
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -407,8 +432,9 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        if target_app.is_some() || self.checks_frame_layout() {
+            // Element tables: of the bound target, or in full-screen Drive of the app in front.
+            capabilities.push(CAPABILITIES[1].to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -497,6 +523,17 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        let front = self.checks_frame_layout().then(|| self.b.probe.front_app()).flatten();
+        if let Some((target, _)) = &front
+            && let CaptureScope::FullScreen { display } = &mut self.cfg.scope
+        {
+            // Drive follows the work: the monitor the app in front is on.
+            // Each frame names its display and keeps its own mapping.
+            let displays = self.b.capture.displays();
+            if let Some(on) = privacy::private_display(*target, &displays, &self.b.capture.windows()) {
+                *display = on;
+            }
+        }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
@@ -574,17 +611,58 @@ impl<T: Transport> Client<T> {
         }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
+        } else if self.checks_frame_layout() {
+            if front != self.front {
+                self.front = front;
+                self.reported_focus = None;
+                let held = self.b.input.held();
+                self.send_state(held, Point { x: 0.0, y: 0.0 }, None)?;
+            }
+            if let Some((target, _)) = self.front {
+                self.send_table(target, seq, plan.region, size)?;
+            }
         }
         Ok(true)
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+        let whole_screen = self.binding().is_none();
+        let tree = match self.b.ax.tree(target, region, size) {
+            Ok(tree) => tree,
+            // The front app may be closing: this frame goes without a table.
+            Err(e) if whole_screen => {
+                self.log.push(format!("no element table: {e}"));
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         self.report_focus(&tree, target)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &elements);
-        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        // Whole screen: which app the table lists, and which of its elements
+        // another app's window hides (a click there would reach that window).
+        let (app, covered) = if whole_screen {
+            let scale = (region[2] / size[0] as f64, region[3] / size[1] as f64);
+            let covered: Vec<u32> = elements
+                .iter()
+                .filter(|e| {
+                    let x = region[0] + (e.x as f64 + e.w as f64 / 2.0) * scale.0;
+                    let y = region[1] + (e.y as f64 + e.h as f64 / 2.0) * scale.1;
+                    self.b.probe.owner_at(x, y) != Some(target.pid)
+                })
+                .filter_map(|e| e.n)
+                .collect();
+            (self.front.as_ref().map(|(_, name)| name.clone()), covered)
+        } else {
+            (None, Vec::new())
+        };
+        let front = (app.clone(), covered.clone());
+        let same_front = self.last_front == front;
+        self.last_front = front;
+        if same_front
+            && self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
+            && let Some((table, _, of)) = self.tables.back()
+            && *of == target
         {
             let table = table.clone();
             return self.send(
@@ -606,7 +684,7 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back((table.clone(), elements.clone(), target));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
@@ -617,8 +695,8 @@ impl<T: Transport> Client<T> {
                 table,
                 frame_seq: seq,
                 frame: size,
-                app: None,
-                covered: None,
+                app,
+                covered: (!covered.is_empty()).then_some(covered),
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
                 unchanged: None,
@@ -673,7 +751,7 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = self.confirm(&r.summary)?;
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -687,7 +765,9 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
+                // In full-screen Drive, the app in front.
+                let of = self.binding().or(self.front.as_ref().map(|(target, _)| *target));
+                let (elements, frame, windows) = match (of, self.frames.back()) {
                     (Some(target), Some((_, m))) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
                         let windows = self
@@ -700,7 +780,7 @@ impl<T: Transport> Client<T> {
                 };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
-                    CaptureScope::FullScreen { .. } => None,
+                    CaptureScope::FullScreen { .. } => self.front.as_ref().map(|(_, name)| name.clone()),
                 };
                 self.send(
                     ev::AX_RESULT,
@@ -914,14 +994,24 @@ impl<T: Transport> Client<T> {
     /// click landed in one. Reads roles, frames and focus only (no value).
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
     /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// is read (no other app's tree), so it counts as one too, except in
+    /// full-screen Drive, which asks only for the kind of the focused control.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
-            return true;
+            if self.cfg.mode != Mode::Drive {
+                return true;
+            }
+            if let Some(t) = self.last_ran_at {
+                std::thread::sleep(FOCUS_MOVES.saturating_sub(t.elapsed()));
+            }
+            return self.b.ax.focus_is_secure().unwrap_or_else(|e| {
+                self.log
+                    .push(format!("focus read failed, counted as a password field: {e}"));
+                true
+            });
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -965,6 +1055,43 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// Who answers the brain's confirmation requests (a dialog on Windows).
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// What `open "name"` does in full-screen Drive.
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = Some(opener);
+    }
+
+    /// The user's answer about a risky step; without a confirmer, the
+    /// configured policy. The socket is read meanwhile so the brain's
+    /// keepalive is answered, and Esc twice is a no.
+    fn confirm(&mut self, summary: &str) -> Result<bool, String> {
+        if self.stopped {
+            return Ok(false);
+        }
+        let Some(mut ask) = self.confirmer.take() else {
+            return Ok(self.cfg.confirm == ConfirmPolicy::Approve);
+        };
+        let mut failed = None;
+        let yes = ask(summary, &mut || {
+            self.keep_alive(Duration::from_millis(50));
+            if let Err(e) = self.poll_user() {
+                failed = Some(e);
+            }
+            failed.is_none() && !self.stopped
+        });
+        self.confirmer = Some(ask);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // What the user did in the dialog is not a takeover of the next step.
+        self.poll_user()?;
+        Ok(yes && !self.stopped)
+    }
+
     /// The OS user-input monitor, polled between brain messages and before
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
@@ -996,7 +1123,7 @@ impl<T: Transport> Client<T> {
     /// start when it was not), so that answers `already-open` instead
     /// of a refusal the planner kept working around. Anything else: the
     /// clients have no launcher, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         if let CaptureScope::Private {
             name: target, binding, ..
         } = &self.cfg.scope
@@ -1026,11 +1153,18 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
+        if self.cfg.mode == Mode::Drive
+            && let Some(opener) = self.opener.as_mut()
+        {
+            return opener(name);
+        }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        if self.binding().is_none() && !self.checks_frame_layout() {
+            return Err("no_target_app".into());
+        }
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -1039,7 +1173,17 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        let (_, table, of) = self
+            .tables
+            .iter()
+            .find(|(t, _, _)| *t == r.table)
+            .ok_or("stale_target")?;
+        let target = match self.binding() {
+            Some(target) => target,
+            // Full-screen Drive: only while the app the table lists is in front.
+            None if self.b.probe.front_app().is_some_and(|(front, _)| front == *of) => *of,
+            None => return Err("stale_target".into()),
+        };
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
@@ -1186,7 +1330,8 @@ impl<T: Transport> Client<T> {
     ) -> Result<(), String> {
         let state = ClientState {
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
+            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope)
+                .or_else(|| self.front.as_ref().map(|(_, name)| name.clone())),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: self.reported_focus.clone(),

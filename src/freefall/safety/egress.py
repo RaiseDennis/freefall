@@ -59,6 +59,9 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
             return True
         if vendor == "structured":  # structured:<provider spec>
             return bool(rest) and is_local("provider", rest, cfg)
+        if vendor == "split":  # split:<done spec>|<other spec>: only when both halves are
+            halves = rest.split("|")
+            return len(halves) == 2 and all(h.strip() and is_local("decider", h, cfg) for h in halves)
         return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
     if vendor in OFFLINE_PROVIDERS:
         return True

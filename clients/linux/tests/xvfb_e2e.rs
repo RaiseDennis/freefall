@@ -275,6 +275,7 @@ fn xvfb_end_to_end() {
             fake: false,
             seconds: 20,
             yes: false,
+            allow_drive: false,
             show_password_managers: false,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
@@ -286,6 +287,8 @@ fn xvfb_end_to_end() {
             consent: None,
             owner_token: None,
             window_changed: real.window_changed,
+            confirmer: None,
+            opener: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());
